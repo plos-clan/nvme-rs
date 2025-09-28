@@ -1,4 +1,4 @@
-use alloc::collections::vec_deque::VecDeque;
+use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::Arc;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU16, Ordering};
@@ -44,7 +44,7 @@ pub struct IoQueuePair<A: Allocator> {
     comp_queue: CompQueue,
     prp_manager: PrpManager,
     max_transfer_size: usize,
-    submitted: VecDeque<PrpResult>,
+    submitted: BTreeMap<u16, PrpResult>,
 }
 
 impl<A: Allocator> IoQueuePair<A> {
@@ -78,7 +78,7 @@ impl<A: Allocator> IoQueuePair<A> {
         lba: u64,
         address: usize,
         write: bool,
-    ) -> Result<()> {
+    ) -> Result<u16> {
         if bytes > self.max_transfer_size {
             return Err(Error::IoSizeExceedsMdts);
         }
@@ -93,8 +93,9 @@ impl<A: Allocator> IoQueuePair<A> {
         let prp = prp_result.get_prp();
         let blocks = bytes as u64 / self.namespace.block_size();
 
+        let cmd_id = self.sub_queue.tail as u16;
         let command = Command::read_write(
-            self.sub_queue.tail as u16,
+            cmd_id,
             self.namespace.id(),
             lba,
             blocks as u16 - 1,
@@ -106,8 +107,8 @@ impl<A: Allocator> IoQueuePair<A> {
             Ok(new_tail) => {
                 self.doorbell_helper
                     .write(Doorbell::SubTail(*self.id), new_tail as u32);
-                self.submitted.push_back(prp_result);
-                Ok(())
+                self.submitted.insert(cmd_id, prp_result);
+                Ok(cmd_id)
             }
             Err(err) => {
                 self.prp_manager
@@ -125,28 +126,52 @@ impl<A: Allocator> IoQueuePair<A> {
     /// `read` or `write` has been completed by the device. It also handles
     /// resource cleanup for the completed requests.
     pub fn flush(&mut self) -> Result<()> {
-        let num_to_complete = self.submitted.len();
-
-        if num_to_complete == 0 {
-            return Ok(());
+        while !self.submitted.is_empty() {
+            match self.poll() {
+                Ok(Some(_)) => continue,
+                Ok(None) => core::hint::spin_loop(),
+                Err(e) => return Err(e),
+            }
         }
+        Ok(())
+    }
 
-        let (tail, entry) = self.comp_queue.pop_n(num_to_complete);
+    /// Polls for a completed I/O operation.
+    ///
+    /// This function checks the completion queue for any completed commands.
+    /// If a command is found, its associated resources are cleaned up,
+    /// and its command ID is returned. If no commands are complete, `None` is returned.
+    ///
+    /// It also rings the Completion Queue Head Doorbell (CQHDBL) to notify
+    /// the device of consumed entries.
+    ///
+    /// Returns:
+    /// - `Ok(Some(cmd_id))` if a command completed.
+    /// - `Ok(None)` if no command completed.
+    /// - `Err(Error::CommandFailed(status))` if failed with an error status.
+    pub fn poll(&mut self) -> Result<Option<u16>> {
+        let Some((head, entry)) = self.comp_queue.try_pop() else {
+            return Ok(None);
+        };
+
         let doorbell = Doorbell::CompHead(*self.id);
-        self.doorbell_helper.write(doorbell, tail as u32);
+        self.doorbell_helper.write(doorbell, head as u32);
 
-        while let Some(prp_result) = self.submitted.pop_front() {
+        let cmd_id = entry.cmd_id;
+        let status = (entry.status >> 1) & 0xff;
+
+        if let Some(prp_result) = self.submitted.remove(&cmd_id) {
             self.prp_manager
                 .release(prp_result, self.allocator.as_ref());
         }
 
-        let status = (entry.status >> 1) & 0xff;
-        if status != 0 {
-            return Err(Error::CommandFailed(status));
-        }
         self.sub_queue.head = entry.sq_head as usize;
 
-        Ok(())
+        if status != 0 {
+            Err(Error::CommandFailed(status))
+        } else {
+            Ok(Some(cmd_id))
+        }
     }
 }
 
@@ -165,14 +190,14 @@ impl<A: Allocator> IoQueuePair<A> {
     /// Call `flush()` to wait for all submitted requests to complete.
     ///
     /// Returns an error if the submission queue is full.
-    pub fn read(&mut self, dest: *mut u8, bytes: usize, lba: u64) -> Result<()> {
+    pub fn read(&mut self, dest: *mut u8, bytes: usize, lba: u64) -> Result<u16> {
         self.submit_and_track(bytes, lba, dest as usize, false)
     }
 
     /// Submits a write request to the queue without blocking.
     ///
     /// See `read` for more details.
-    pub fn write(&mut self, src: *const u8, bytes: usize, lba: u64) -> Result<()> {
+    pub fn write(&mut self, src: *const u8, bytes: usize, lba: u64) -> Result<u16> {
         self.submit_and_track(bytes, lba, src as usize, true)
     }
 }

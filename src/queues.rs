@@ -12,7 +12,7 @@ pub(crate) struct Completion {
     _rsvd: u32,
     pub sq_head: u16,
     sq_id: u16,
-    cmd_id: u16,
+    pub cmd_id: u16,
     pub status: u16,
 }
 
@@ -107,6 +107,7 @@ impl CompQueue {
     /// Pops a step of completion entries from the queue.
     ///
     /// It returns the final head position and the completion entry.
+    #[allow(dead_code)]
     pub fn pop_n(&mut self, step: usize) -> (usize, Completion) {
         self.head += step - 1;
         if self.head >= self.data.count {
